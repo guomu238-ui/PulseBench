@@ -1,0 +1,148 @@
+name: PulseBench CI & Pages
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  linux-sanitizer-tests:
+    name: Linux GCC C++20 (epoll + ASan/UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake (ASan + UBSan + Werror)
+        run: |
+          cmake -S . -B build-san \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DPULSEBENCH_WERROR=ON \
+            -DPULSEBENCH_ENABLE_SANITIZERS=ON
+
+      - name: Build project and tests
+        run: cmake --build build-san --parallel
+
+      - name: Run CTest under ASan & UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:abort_on_error=0
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --test-dir build-san --output-on-failure
+
+  linux-release-benchmark:
+    name: Linux Release Benchmark & Dashboard Artifact
+    runs-on: ubuntu-latest
+    needs: linux-sanitizer-tests
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake (Release + Werror)
+        run: |
+          cmake -S . -B build-release \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPULSEBENCH_WERROR=ON
+
+      - name: Build Release binaries
+        run: cmake --build build-release --parallel
+
+      - name: Run Release CTest suite
+        run: ctest --test-dir build-release --output-on-failure
+
+      - name: Run real Linux epoll benchmarks and gate checks
+        run: |
+          rm -rf dashboard/data
+          mkdir -p dashboard/data
+
+          # 1. GET /fast baseline (expected gate PASS, exit 0)
+          ./build-release/pulsebench run --self-server \
+            --path /fast --threads 2 --connections 16 --duration-sec 1 \
+            --max-p99-ms 50 --out-dir dashboard/data
+
+          # 2. POST /echo JSON payload with custom header (expected gate PASS, exit 0)
+          ./build-release/pulsebench run --self-server \
+            --method POST --path /echo \
+            --header "X-Bench-Client: PulseBench-CI" \
+            --body '{"order_id":1001,"qty":2}' \
+            --threads 2 --connections 16 --duration-sec 1 \
+            --max-p99-ms 50 --out-dir dashboard/data
+
+          # 3. GET /slow fault-injection gate check (expected gate FAIL, exit 1)
+          set +e
+          ./build-release/pulsebench gate --self-server \
+            --path /slow?ms=60 --threads 2 --connections 8 --duration-sec 0.8 \
+            --max-p99-ms 25 --out-dir dashboard/data
+          slow_exit=$?
+          set -e
+          if [ "$slow_exit" -ne 1 ]; then
+            echo "Expected /slow gate to fail with exit code 1, got $slow_exit"
+            exit 1
+          fi
+
+          # 4. GET /fast concurrency scaling suite (10 / 50 / 100 / 200 connections)
+          ./build-release/pulsebench suite --self-server \
+            --path /fast --threads 2 --scaling 10,50,100,200 --duration-sec 1 \
+            --max-p99-ms 50 --out-dir dashboard/data
+
+          rm -f dashboard/data/.pulsebench.lock
+
+      - name: Verify generated report.json, history.json and bundle.js
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          data_dir = Path("dashboard/data")
+          report = json.loads((data_dir / "report.json").read_text(encoding="utf-8"))
+          history = json.loads((data_dir / "history.json").read_text(encoding="utf-8"))
+          bundle = (data_dir / "bundle.js").read_text(encoding="utf-8")
+
+          assert report["schema_version"] == 1
+          assert "epoll" in report["meta"]["engine"], report["meta"]["engine"]
+          assert report["gate"]["passed"] is True
+          assert len(report["scaling_curve"]) == 4
+          assert sum(b["count"] for b in report["latency_buckets"]) == report["summary"]["success_requests"]
+          assert len(history["runs"]) == 4
+          assert [r["gate_passed"] for r in history["runs"]] == [True, True, False, True]
+          assert bundle.startswith("window.PULSEBENCH_BUNDLE = ")
+          print(
+              f"Verified Linux epoll report: peak_qps={report['summary']['qps']:.1f}, "
+              f"p99_ms={report['summary']['p99_ms']:.2f}, conns={report['meta']['connections']}"
+          )
+          PY
+
+      - name: Setup GitHub Pages
+        if: github.event_name != 'pull_request'
+        uses: actions/configure-pages@v5
+
+      - name: Upload dashboard artifact for Pages
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dashboard
+
+  deploy-pages:
+    name: Deploy Telemetry Dashboard to GitHub Pages
+    runs-on: ubuntu-latest
+    needs: linux-release-benchmark
+    if: github.event_name != 'pull_request'
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PulseBench — C++20 异步 HTTP 性能评估看板</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand-group">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 28 28" width="24" height="24" fill="none">
+            <rect x="2" y="2" width="24" height="24" rx="7" stroke="currentColor" stroke-width="1.8" opacity="0.35"/>
+            <path d="M5 15.5h4.2l2.3-6.2 3.1 10.4 2.4-5.4 1.6 1.2H23" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div>
+          <h1 class="brand-title">PulseBench</h1>
+          <p class="brand-subtitle">C++20 高并发异步 HTTP 压测与尾延迟性能评估看板</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <span id="source-badge" class="pill pill-muted">加载中...</span>
+        <label class="btn btn-secondary file-trigger" for="json-file-input">
+          导入 report.json
+          <input id="json-file-input" type="file" accept=".json,application/json" hidden>
+        </label>
+        <button id="theme-toggle" class="btn btn-secondary" type="button" aria-label="切换明暗主题">浅色模式</button>
+      </div>
+    </header>
+
+    <section id="empty-state" class="empty-state hidden" aria-live="polite">
+      <div class="empty-card">
+        <div class="empty-icon" aria-hidden="true">
+          <svg viewBox="0 0 48 48" width="44" height="44" fill="none">
+            <circle cx="24" cy="24" r="20" stroke="currentColor" stroke-width="2" opacity="0.28"/>
+            <path d="M12 25h6l3-9 5 16 4-8 2 1h4" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <h2>尚未检测到真实压测报告</h2>
+        <p id="empty-reason">请运行 PulseBench 并传入 <code>--out-dir dashboard/data</code> 以生成真实的 <code>report.json</code>、<code>history.json</code> 与离线 <code>bundle.js</code>，或点击右上角导入本地报告文件。</p>
+        <pre class="code-block"><code>pulsebench suite --self-server --path /fast --threads 2 --scaling 4,16,32,64 --duration-sec 0.6 --out-dir dashboard/data</code></pre>
+      </div>
+    </section>
+
+    <main id="dashboard-main" class="dashboard-main hidden">
+      <!-- 运行元数据与门禁摘要 -->
+      <section class="meta-strip card">
+        <div class="meta-primary">
+          <div class="meta-badges">
+            <span id="gate-pill" class="pill pill-pass">门禁通过</span>
+            <span id="method-pill" class="pill pill-accent">GET</span>
+            <span id="mode-pill" class="pill pill-accent">梯度压测</span>
+            <span id="engine-pill" class="pill pill-muted">PulseBench C++20</span>
+            <span id="platform-pill" class="pill pill-muted">未知平台</span>
+          </div>
+          <div class="meta-target-row">
+            <span class="meta-label">压测目标</span>
+            <code id="meta-target" class="mono-value">-</code>
+            <span class="meta-sep">•</span>
+            <span class="meta-label">运行编号</span>
+            <code id="meta-run-id" class="mono-value">-</code>
+            <span class="meta-sep">•</span>
+            <span class="meta-label">开始时间</span>
+            <span id="meta-started" class="mono-value">-</span>
+          </div>
+        </div>
+        <div class="meta-stats-inline">
+          <div class="inline-stat">
+            <span class="inline-stat-label">工作线程</span>
+            <strong id="meta-threads" class="mono-value">-</strong>
+          </div>
+          <div class="inline-stat">
+            <span class="inline-stat-label">峰值并发</span>
+            <strong id="meta-connections" class="mono-value">-</strong>
+          </div>
+          <div class="inline-stat">
+            <span class="inline-stat-label">压测耗时</span>
+            <strong id="meta-duration" class="mono-value">-</strong>
+          </div>
+          <div class="inline-stat">
+            <span class="inline-stat-label">TCP 建连数</span>
+            <strong id="meta-connects" class="mono-value">-</strong>
+          </div>
+        </div>
+      </section>
+
+      <!-- 性能阈值门禁结果栏 -->
+      <section id="gate-banner" class="gate-banner card">
+        <div class="gate-banner-head">
+          <div class="gate-verdict-text">
+            <span id="gate-dot" class="status-dot"></span>
+            <strong id="gate-title">性能阈值门禁通过</strong>
+          </div>
+          <div id="gate-checks" class="gate-checks"></div>
+        </div>
+        <ul id="gate-reasons" class="gate-reasons hidden"></ul>
+      </section>
+
+      <!-- 6 项核心 KPI 指标卡 -->
+      <section class="kpi-grid" aria-label="核心性能指标">
+        <article class="kpi-card card">
+          <div class="kpi-head">
+            <span class="kpi-label">吞吐量（QPS）</span>
+            <span id="kpi-qps-delta" class="kpi-delta"></span>
+          </div>
+          <div id="kpi-qps" class="kpi-value mono-value">-</div>
+          <div id="kpi-qps-sub" class="kpi-sub">每秒完成请求数</div>
+        </article>
+
+        <article class="kpi-card card">
+          <div class="kpi-head">
+            <span class="kpi-label">P99 尾延迟</span>
+            <span id="kpi-p99-delta" class="kpi-delta"></span>
+          </div>
+          <div id="kpi-p99" class="kpi-value mono-value">-</div>
+          <div id="kpi-p99-sub" class="kpi-sub">门禁阈值对比</div>
+        </article>
+
+        <article class="kpi-card card">
+          <div class="kpi-head">
+            <span class="kpi-label">P95 / P50 / P99.9</span>
+          </div>
+          <div id="kpi-p95" class="kpi-value mono-value">-</div>
+          <div id="kpi-percentiles-sub" class="kpi-sub">中位数与极端长尾</div>
+        </article>
+
+        <article class="kpi-card card">
+          <div class="kpi-head">
+            <span class="kpi-label">请求错误率</span>
+            <span id="kpi-err-delta" class="kpi-delta"></span>
+          </div>
+          <div id="kpi-error-rate" class="kpi-value mono-value">-</div>
+          <div id="kpi-error-sub" class="kpi-sub">失败 / 成功请求数</div>
+        </article>
+
+        <article class="kpi-card card">
+          <div class="kpi-head">
+            <span class="kpi-label">网络吞吐带宽</span>
+          </div>
+          <div id="kpi-throughput" class="kpi-value mono-value">-</div>
+          <div id="kpi-throughput-sub" class="kpi-sub">原始报文接收速率</div>
+        </article>
+
+        <article class="kpi-card card">
+          <div class="kpi-head">
+            <span class="kpi-label">Keep-Alive 复用率</span>
+          </div>
+          <div id="kpi-reuse" class="kpi-value mono-value">-</div>
+          <div id="kpi-reuse-sub" class="kpi-sub">单 TCP 连接平均承载请求</div>
+        </article>
+      </section>
+
+      <!-- 主图表区 -->
+      <section class="charts-grid">
+        <article class="card chart-card">
+          <div class="card-header">
+            <div>
+              <h2>并发扩展拐点曲线</h2>
+              <p class="card-subtitle">双轴视图：吞吐量（QPS）与尾延迟（P95 / P99 ms）随并发数变化趋势</p>
+            </div>
+            <div id="scaling-peak-badge" class="pill pill-accent hidden">峰值</div>
+          </div>
+          <div class="chart-legend">
+            <span class="legend-item"><i class="swatch swatch-qps"></i>QPS（左轴）</span>
+            <span class="legend-item"><i class="swatch swatch-p99"></i>P99 延迟 ms（右轴）</span>
+            <span class="legend-item"><i class="swatch swatch-p95"></i>P95 延迟 ms（右轴）</span>
+          </div>
+          <div id="scaling-chart-wrap" class="chart-wrap"></div>
+          <div id="scaling-table-wrap" class="mini-table-wrap"></div>
+        </article>
+
+        <article class="card chart-card">
+          <div class="card-header">
+            <div>
+              <h2>微秒级延迟分布与分位阶梯</h2>
+              <p class="card-subtitle">5 档精确分桶统计与全量百分位延迟阶梯</p>
+            </div>
+            <span id="bucket-conservation-badge" class="pill pill-muted">0 条样本</span>
+          </div>
+          <div id="buckets-chart-wrap" class="chart-wrap"></div>
+          <div class="subsection-title">全分位延迟阶梯（ms）</div>
+          <div id="percentile-ladder" class="ladder-grid"></div>
+        </article>
+      </section>
+
+      <!-- 错误诊断 + 多轮对比 -->
+      <section class="bottom-grid">
+        <article class="card panel-card">
+          <div class="card-header">
+            <div>
+              <h2>错误分类诊断</h2>
+              <p class="card-subtitle">建连失败、请求超时、HTTP 4xx/5xx 与协议解析异常统计</p>
+            </div>
+            <span id="error-total-badge" class="pill pill-muted">0 次错误</span>
+          </div>
+          <div id="error-breakdown" class="error-list"></div>
+        </article>
+
+        <article class="card panel-card">
+          <div class="card-header">
+            <div>
+              <h2>多轮压测对比（基准 A vs 目标 B）</h2>
+              <p class="card-subtitle">从 history.json 中任选两次真实运行进行回归对比</p>
+            </div>
+          </div>
+          <div id="compare-controls" class="compare-controls">
+            <label class="select-field">
+              <span>基准轮次（Run A）</span>
+              <select id="compare-select-a"></select>
+            </label>
+            <label class="select-field">
+              <span>对比轮次（Run B）</span>
+              <select id="compare-select-b"></select>
+            </label>
+          </div>
+          <div id="compare-grid" class="compare-grid"></div>
+        </article>
+      </section>
+
+      <!-- 历史趋势与明细表 -->
+      <section class="card history-card">
+        <div class="card-header">
+          <div>
+            <h2>历史运行趋势与记录</h2>
+            <p class="card-subtitle">按时间顺序追踪各轮压测的 QPS 与 P99 演进趋势</p>
+          </div>
+          <span id="history-count-badge" class="pill pill-muted">0 条记录</span>
+        </div>
+        <div id="history-trend-wrap" class="chart-wrap chart-wrap-compact"></div>
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>运行编号</th>
+                <th>模式</th>
+                <th>执行引擎</th>
+                <th>压测目标</th>
+                <th class="num">并发数</th>
+                <th class="num">总请求数</th>
+                <th class="num">QPS</th>
+                <th class="num">P95 (ms)</th>
+                <th class="num">P99 (ms)</th>
+                <th class="num">错误率</th>
+                <th>门禁</th>
+              </tr>
+            </thead>
+            <tbody id="history-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span>PulseBench — 零重型依赖 C++20 异步 HTTP 压测引擎</span>
+      <span>纯本地静态可视化看板（零外网 CDN · 支持离线双击打开）</span>
+    </footer>
+  </div>
+
+  <div id="chart-tooltip" class="chart-tooltip hidden" role="tooltip"></div>
+
+  <script src="data/bundle.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
