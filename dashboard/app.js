@@ -65,7 +65,13 @@
 
   function translateReason(reason) {
     const raw = str(reason, "未通过性能门禁");
-    return REASON_TRANSLATIONS[raw] || raw;
+    if (REASON_TRANSLATIONS[raw]) return REASON_TRANSLATIONS[raw];
+    const match = raw.match(/^scaling step connections=(\d+) failed: (.+)$/);
+    if (match) {
+      const subReasons = match[2].split("; ").map((part) => REASON_TRANSLATIONS[part] || part).join("；");
+      return `并发档位 ${match[1]} 未通过门禁：${subReasons}`;
+    }
+    return raw;
   }
 
   function fmtInt(value) {
@@ -865,8 +871,11 @@
     trendWrap.appendChild(svg);
 
     const currentId = report && report.meta ? report.meta.run_id : "";
+    let highlightedCurrent = false;
     for (const run of [...history].reverse()) {
-      const tr = el("tr", run.run_id === currentId ? "is-current" : "");
+      const isCurrent = !highlightedCurrent && currentId.length > 0 && run.run_id === currentId;
+      if (isCurrent) highlightedCurrent = true;
+      const tr = el("tr", isCurrent ? "is-current" : "");
       tr.appendChild(el("td", "mono-value", str(run.run_id)));
       tr.appendChild(el("td", "", formatMode(run.mode)));
       tr.appendChild(el("td", "", str(run.engine)));

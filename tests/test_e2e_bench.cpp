@@ -1,9 +1,13 @@
 #include "pulsebench/runner.hpp"
 #include "pulsebench/bench_server.hpp"
+#include "net/socket_utils.hpp"
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <set>
 #include <thread>
+#include <unordered_map>
 
 using namespace pulsebench;
 using namespace std::chrono_literals;
@@ -205,4 +209,102 @@ TEST_F(BenchmarkTest, PostEchoMeasuresThroughputAndPreservesMethod) {
     EXPECT_GT(result.summary.throughput_mb_s, 0);
     EXPECT_GE(result.total_connects, 1U);
     EXPECT_LE(result.total_connects, value.connections);
+}
+
+TEST_F(BenchmarkTest, ConsecutiveRunsGenerateUniqueRunIds) {
+    std::set<std::string> ids;
+    auto value = config("/fast");
+    value.threads = 1;
+    value.connections = 2;
+    value.duration_sec = 0.05;
+    for (int i = 0; i < 5; ++i) {
+        const auto result = run_benchmark(value);
+        ASSERT_TRUE(result.ok) << result.error;
+        ids.insert(result.meta.run_id);
+    }
+    EXPECT_EQ(ids.size(), 5U);
+}
+
+TEST(BenchmarkGateRegression, ScalingSuiteFailsGateWhenAnyStepFails) {
+    net::NetworkRuntime runtime;
+    ASSERT_TRUE(runtime.ok());
+    net::SocketHandle listener;
+    std::uint16_t listen_port = 0;
+    ASSERT_TRUE(net::bind_and_listen_loopback_ipv4(listener, listen_port));
+    ASSERT_TRUE(net::set_non_blocking(listener.native_handle(), true));
+    std::atomic<bool> stop_server{false};
+    std::jthread mock_server([&] {
+        auto loop = net::create_event_loop();
+        if (!loop || !loop->add(listener.native_handle(), net::kEventRead)) return;
+        struct Peer {
+            net::SocketHandle sock;
+            bool fail_step = false;
+            std::string input;
+        };
+        std::unordered_map<net::NativeSocket, Peer> peers;
+        std::size_t accepted_total = 0;
+        std::vector<net::Event> events;
+        constexpr std::string_view kOk = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+        constexpr std::string_view kFail = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nfail";
+        while (!stop_server.load(std::memory_order_relaxed)) {
+            if (loop->poll(events, 5) < 0) break;
+            for (const auto& ev : events) {
+                if (ev.fd == listener.native_handle()) {
+                    for (;;) {
+                        net::SocketHandle accepted(::accept(listener.native_handle(), nullptr, nullptr));
+                        if (!accepted) break;
+                        const auto fd = accepted.native_handle();
+                        if (!net::set_non_blocking(fd, true)) continue;
+                        ++accepted_total;
+                        // Step 1 uses 1 connection (200 OK); Step 2 connects additional sockets (503).
+                        const bool should_fail = accepted_total >= 2;
+                        if (loop->add(fd, net::kEventRead)) {
+                            peers.emplace(fd, Peer{std::move(accepted), should_fail, {}});
+                        }
+                    }
+                    continue;
+                }
+                const auto it = peers.find(ev.fd);
+                if (it == peers.end()) continue;
+                std::array<char, 4096> buf{};
+                const int n = net::receive_bytes(ev.fd, buf.data(), static_cast<int>(buf.size()));
+                if (n <= 0) {
+                    if (n < 0 && net::is_would_block_error(net::last_socket_error())) continue;
+                    loop->remove(ev.fd);
+                    peers.erase(it);
+                    continue;
+                }
+                it->second.input.append(buf.data(), static_cast<std::size_t>(n));
+                for (;;) {
+                    const auto end = it->second.input.find("\r\n\r\n");
+                    if (end == std::string::npos) break;
+                    it->second.input.erase(0, end + 4);
+                    const auto resp = it->second.fail_step ? kFail : kOk;
+                    net::send_bytes(ev.fd, resp.data(), static_cast<int>(resp.size()));
+                }
+            }
+        }
+        loop.reset();
+        peers.clear();
+    });
+
+    BenchConfig cfg;
+    cfg.target_url = "http://127.0.0.1:" + std::to_string(listen_port) + "/fast";
+    cfg.mode = RunMode::ScalingSuite;
+    cfg.threads = 1;
+    cfg.scaling_connections = {1, 2};
+    cfg.duration_sec = 0.2;
+    cfg.thresholds.max_p99_ms = 50.0;
+    cfg.thresholds.max_error_rate = 0.01;
+    const auto result = run_benchmark(cfg);
+    stop_server.store(true, std::memory_order_relaxed);
+    mock_server.join();
+
+    ASSERT_TRUE(result.ok) << result.error;
+    ASSERT_EQ(result.scaling_curve.size(), 2U);
+    EXPECT_EQ(result.scaling_curve[0].error_rate, 0.0);
+    EXPECT_GT(result.scaling_curve[0].qps, 0.0);
+    EXPECT_DOUBLE_EQ(result.scaling_curve[1].error_rate, 1.0);
+    EXPECT_FALSE(result.gate.passed);
+    EXPECT_TRUE(has_reason(result.gate, "connections=2"));
 }

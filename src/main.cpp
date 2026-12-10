@@ -13,8 +13,40 @@
 #include <optional>
 #include <string_view>
 #include <thread>
+#include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#include <shellapi.h>
+#endif
 
 namespace {
+std::vector<std::string> load_utf8_args(int argc, char* argv[]) {
+#ifdef _WIN32
+    int wide_argc = 0;
+    LPWSTR* wide_argv = CommandLineToArgvW(GetCommandLineW(), &wide_argc);
+    if (wide_argv) {
+        const std::unique_ptr<LPWSTR, decltype(&LocalFree)> guard(wide_argv, LocalFree);
+        std::vector<std::string> out;
+        out.reserve(static_cast<std::size_t>(wide_argc));
+        for (int i = 0; i < wide_argc; ++i) {
+            const int needed = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide_argv[i], -1, nullptr, 0, nullptr, nullptr);
+            if (needed <= 0) throw std::runtime_error("Could not decode Windows command-line arguments as UTF-8");
+            std::string utf8(static_cast<std::size_t>(needed - 1), '\0');
+            if (needed > 1 &&
+                WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide_argv[i], -1, utf8.data(), needed, nullptr, nullptr) <= 0) {
+                throw std::runtime_error("Could not decode Windows command-line arguments as UTF-8");
+            }
+            out.push_back(std::move(utf8));
+        }
+        return out;
+    }
+#endif
+    std::vector<std::string> out;
+    out.reserve(static_cast<std::size_t>(argc));
+    for (int i = 0; i < argc; ++i) out.emplace_back(argv[i]);
+    return out;
+}
+
 // Only lock-free atomic operations are used from the signal handler.
 static_assert(std::atomic<bool>::is_always_lock_free);
 std::atomic<bool> interrupted{false};
@@ -244,8 +276,13 @@ int benchmark(int argc, char* argv[]) {
 }
 
 int main(int argc, char* argv[]) try {
-    if (argc == 2) {
-        const std::string_view arg(argv[1]);
+    auto utf8_storage = load_utf8_args(argc, argv);
+    std::vector<char*> utf8_argv;
+    utf8_argv.reserve(utf8_storage.size());
+    for (auto& item : utf8_storage) utf8_argv.push_back(item.data());
+    const int utf8_argc = static_cast<int>(utf8_argv.size());
+    if (utf8_argc == 2) {
+        const std::string_view arg(utf8_argv[1]);
         if (arg == "--version") { std::cout << "PulseBench 0.1.0\n"; return 0; }
         if (arg == "--help" || arg == "-h") {
             std::cout << "PulseBench: local HTTP benchmark foundations\n"
@@ -267,14 +304,14 @@ int main(int argc, char* argv[]) try {
             return 0;
         }
     }
-    if (argc >= 2 && std::string_view(argv[1]) == "server") return serve(argc, argv);
-    if (argc >= 2) {
-        const std::string_view command(argv[1]);
-        if (command == "run" || command == "suite" || command == "gate") return benchmark(argc, argv);
+    if (utf8_argc >= 2 && std::string_view(utf8_argv[1]) == "server") return serve(utf8_argc, utf8_argv.data());
+    if (utf8_argc >= 2) {
+        const std::string_view command(utf8_argv[1]);
+        if (command == "run" || command == "suite" || command == "gate") return benchmark(utf8_argc, utf8_argv.data());
     }
-    if (argc == 3 && std::string_view(argv[1]) == "--check-url") {
+    if (utf8_argc == 3 && std::string_view(utf8_argv[1]) == "--check-url") {
         pulsebench::ParsedUrl url;
-        const auto result = pulsebench::parse_and_validate_url(argv[2], url);
+        const auto result = pulsebench::parse_and_validate_url(utf8_argv[2], url);
         if (!result.ok) { std::cerr << result.error << '\n'; return 2; }
         std::cout << "scheme=" << url.scheme << " host=" << url.host << " port=" << url.port << " path=" << url.path << '\n';
         return 0;

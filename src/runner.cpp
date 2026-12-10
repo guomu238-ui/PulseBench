@@ -4,11 +4,17 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <ctime>
 #include <exception>
 #include <latch>
 #include <stdexcept>
 #include <thread>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace pulsebench {
 namespace {
@@ -41,7 +47,17 @@ std::string platform() {
 
 RunMeta metadata(const BenchConfig& config) {
     RunMeta meta;
-    const auto time = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    const auto sys_now = std::chrono::system_clock::now();
+    const auto time = std::chrono::system_clock::to_time_t(sys_now);
+    const auto raw_ms = std::chrono::duration_cast<std::chrono::milliseconds>(sys_now.time_since_epoch()).count() % 1000;
+    const unsigned ms = static_cast<unsigned>(raw_ms < 0 ? raw_ms + 1000 : raw_ms);
+    static std::atomic<std::uint64_t> run_seq{0};
+    const auto seq = run_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+#ifdef _WIN32
+    const auto pid = static_cast<unsigned long long>(GetCurrentProcessId());
+#else
+    const auto pid = static_cast<unsigned long long>(getpid());
+#endif
     std::tm utc{};
 #ifdef _WIN32
     if (gmtime_s(&utc, &time) != 0) throw std::runtime_error("Could not format UTC time");
@@ -52,7 +68,9 @@ RunMeta metadata(const BenchConfig& config) {
     std::strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%SZ", &utc);
     meta.started_at = buffer;
     std::strftime(buffer, sizeof(buffer), "%Y%m%d-%H%M%S", &utc);
-    meta.run_id = std::string(buffer) + (config.mode == RunMode::ScalingSuite ? "-suite" : "-run");
+    char suffix[64]{};
+    std::snprintf(suffix, sizeof(suffix), "-%03u-p%llu-%llu", ms, pid, static_cast<unsigned long long>(seq));
+    meta.run_id = std::string(buffer) + suffix + (config.mode == RunMode::ScalingSuite ? "-suite" : "-run");
     meta.target_url = config.target_url;
     meta.method = config.method;
     meta.threads = config.threads;
@@ -249,6 +267,24 @@ BenchResult run_benchmark(BenchConfig config, const std::atomic<bool>* stop_flag
         }
         result.meta.duration_sec = Seconds(Clock::now() - started).count();
         result.gate = evaluate_gate(result.summary, config.thresholds);
+        if (!result.scaling_curve.empty()) {
+            std::vector<std::string> step_failures;
+            for (const auto& point : result.scaling_curve) {
+                const auto step_gate = evaluate_gate(point.summary, config.thresholds);
+                if (!step_gate.passed) {
+                    std::string reason = "scaling step connections=" + std::to_string(point.connections) + " failed: ";
+                    for (std::size_t i = 0; i < step_gate.failure_reasons.size(); ++i) {
+                        if (i != 0) reason += "; ";
+                        reason += step_gate.failure_reasons[i];
+                    }
+                    step_failures.push_back(std::move(reason));
+                }
+            }
+            if (!step_failures.empty()) {
+                result.gate.failure_reasons = std::move(step_failures);
+                result.gate.passed = false;
+            }
+        }
         result.ok = true;
     } catch (const std::exception& error) {
         result.ok = false;

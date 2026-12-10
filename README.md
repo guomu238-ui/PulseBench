@@ -14,16 +14,16 @@
 1. **零重型外部依赖的跨平台异步内核**
    - 核心引擎与内置基准靶机 100% 基于 **C++20 标准库 + OS 原生 Socket / I/O 多路复用 API**（Linux 原生 `epoll`、Windows 原生 `WSAPoll`），不依赖 Boost、libcurl、OpenSSL 或 Docker。
    - 仅在开启单元测试时通过 CMake `FetchContent` 引入固定版本 GoogleTest（`v1.17.0`）。
-2. **HTTP/1.1 Keep-Alive 长连接复用与零热路径分配**
+2. **HTTP/1.1 Keep-Alive 长连接复用与高效内存复用**
    - 支持 `GET` / `POST`、自定义请求头（`--header`，最多 32 个）、字符串/文件请求体（`--body` / `--body-file`，最大 1 MiB，POST 非空体自动补齐 `Content-Length` 与 `Content-Type: application/json`）。
-   - 请求报文在连接构造阶段一次性预拼装，读缓冲预分配复用，热路径零堆分配；增量响应解析器完整支持 `Content-Length` 与 `Transfer-Encoding: chunked`（含逐字节半包、多响应粘包精确消费与 HTTP 走私帧头拦截）。
+   - 网络收发热路径零逐请求堆分配：请求报文在连接构造阶段一次性预拼装，每条连接预分配固定 16 KiB 读缓冲与解析缓冲复用；增量响应解析器完整支持 `Content-Length` 与 `Transfer-Encoding: chunked`（含逐字节半包、多响应粘包精确消费与 HTTP 走私帧头拦截）。
 3. **每线程无锁采样与微秒级精准分位统计**
-   - 每个 Worker 线程独享 `EventLoop`、连接分片与 `alignas(64)` 缓存行对齐的 `WorkerMetrics`（编译期静态断言防 False Sharing），热路径零互斥锁与零全局原子竞争。
-   - 压测结束后统一归并计算精确 R-7 线性插值百分位（`P50 / P90 / P95 / P99 / P99.9`）、5 档微秒级分桶（`<1ms` / `1-5ms` / `5-10ms` / `10-50ms` / `>50ms`）与吞吐带宽（`MB/s`）。
-4. **三大压测模式与自动化阈值门禁**
+   - 每个 Worker 线程独享 `EventLoop`、连接分片与 `alignas(64)` 缓存行对齐的 `WorkerMetrics`（编译期静态断言防 False Sharing），采样热路径零互斥锁与零全局原子竞争（每线程初始预留 16,384 条微秒样本，超量后按需扩容以保存全量样本）。
+   - 压测结束后统一归并排序计算无近似误差的 R-7 线性插值百分位（`P50 / P90 / P95 / P99 / P99.9`）、5 档微秒级分桶（`<1ms` / `1-5ms` / `5-10ms` / `10-50ms` / `>50ms`）与吞吐带宽（`MB/s`）。
+4. **三大压测模式与全阶梯自动化阈值门禁**
    - **持续时间模式（`run`）**：满负载持续施压，探测极限吞吐与长连接复用效率。
    - **恒定 QPS 限速模式（`--qps`）**：基于单调时钟定时调度与突发上限保护，平滑精准限速。
-   - **并发梯度扩展套件（`suite`）**：一键按 `4 / 16 / 32 / 64` 或 `10 / 50 / 100 / 200` 并发梯度实测，自动捕捉峰值 QPS 与 P99 饱和拐点。
+   - **并发梯度扩展套件（`suite`）**：一键按 `4 / 16 / 32 / 64` 或 `10 / 50 / 100 / 200` 并发梯度实测，自动捕捉峰值 QPS 与 P99 饱和拐点，并**逐档校验全部并发阶梯门禁**（任一阶梯超标即判整体门禁失败，绝不漏报）。
    - **阈值门禁（`gate`）**：依据 `P99`、错误率与最低 `QPS` 阈值返回标准 CI 退出码（`0` 通过、`1` 门禁失败或运行出错、`2` 参数/安全校验拒绝）。
 5. **双层 Loopback-Only 安全合规锁 + 内置异步本机靶机**
    - 从 URL 解析层与 `getaddrinfo` 后置 `is_loopback_sockaddr` 双层强制仅允许回环目标（`127.0.0.1`、`localhost`、`::1`），严格拦截公网/私网 IP、八进制/十六进制/整数 IP 混淆、userinfo `@` 混淆、反斜杠、CRLF 注入与帧头覆写。
@@ -96,7 +96,7 @@ PulseBench/
 │       ├── http_wire.hpp                # HTTP 词法与数字解析工具
 │       ├── epoll_loop.cpp               # Linux 原生 epoll 后端
 │       └── win_poll_loop.cpp            # Windows 原生 WSAPoll 后端
-├── tests/                               # 112 项 GoogleTest 单元与端到端集成测试
+├── tests/                               # 114 项 GoogleTest 单元与端到端集成测试
 │   ├── test_config_and_guard.cpp
 │   ├── test_metrics.cpp
 │   ├── test_socket_utils.cpp
@@ -120,7 +120,7 @@ PulseBench/
 ### 1. Linux（GCC / Clang + CMake）
 
 ```bash
-# Release 编译与全量单测（112 项）
+# Release 编译与全量单测（114 项）
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPULSEBENCH_WERROR=ON
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
